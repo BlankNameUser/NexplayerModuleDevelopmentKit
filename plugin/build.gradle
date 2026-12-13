@@ -1,0 +1,26 @@
+// NexPlayer ModuleKit Gradle plugin — no external dependencies, so it
+// builds offline with a local Gradle 8+ distribution (java-gradle-plugin
+// is a core plugin). Consume it as a composite build (see the templates'
+// settings.gradle: pluginManagement { includeBuild '../../plugin' }).
+plugins {
+    id 'java-gradle-plugin'
+}
+
+group = 'neel.nex'
+version = '1.0.0'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+gradlePlugin {
+    plugins {
+        nexModule {
+            id = 'neel.nex.module'
+            implementationClass = 'neel.nex.modulekit.NexModulePlugin'
+            displayName = 'NexPlayer ModuleKit'
+            description = 'packNx: compile, dex, sign and zip a NexPlayer .nx module'
+        }
+    }
+}

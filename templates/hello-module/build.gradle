@@ -1,0 +1,11 @@
+// Gradle route (optional):  gradle packNx
+// Shell route (same output): ../../plugin/pack.sh . --out build/hello-1.0.0.nx
+plugins {
+    id 'neel.nex.module'
+}
+
+nexModule {
+    outputFile = layout.buildDirectory.file('hello-1.0.0.nx')
+    // signingKey = file('keys/release-private.pem')  // unset = .dev-key/ dev key
+    // apiJar = file('../../nexmodule-api/build/libs/nexmodule-api.jar')
+}

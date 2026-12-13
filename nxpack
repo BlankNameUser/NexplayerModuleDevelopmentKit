@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""nxpack — NexPlayer ModuleKit packer/verifier for .nx modules (contract v1).
+
+Stdlib-only Python 3. Mirrors the test host verifier
+(neel.nex.player.modules.host.NxPackage) exactly where the host
+decides acceptance, and adds maker-side checks the host cannot do
+(manifest strictness, forbidden host-internal references).
+
+.nx = zip: manifest.json, classes.dex, publickey.der (RSA SPKI),
+signature.bin (SHA256withRSA over manifest+dex+icon?+banner?+
+assets sorted by bare name), optional icon.png / banner.png /
+assets/<name>. Tampering with any signed byte fails verification.
+
+Commands:
+  nxpack keygen [--bits 3072] [--out-prefix author]
+  nxpack validate <module.nx | package-dir | source-dir>
+  nxpack sign <package-dir> --key author-private.pem [--out m.nx]
+  nxpack sign <package-dir> --generate-key author [--out m.nx]
+  nxpack inspect <module.nx>
+
+Exit code 0 = ok, 1 = validation/verification failure, 2 = usage.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import struct
+import sys
+import zipfile
+
+# ---------------------------------------------------------------- limits
+# Mirror NxPackage constants in the host; do not loosen here, the
+# host refuses anything bigger at install/load time.
+CONTRACT_VERSION = 1
+MAX_BYTES = 64 * 1024 * 1024
+MAX_ICON_BYTES = 512 * 1024
+MAX_BANNER_BYTES = 2 * 1024 * 1024
+MAX_ASSET_BYTES = 4 * 1024 * 1024
+MAX_ASSETS_TOTAL = 8 * 1024 * 1024
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_ENTRIES = 128
+MIN_RSA_BITS = 2048
+
+# Contract v1 vocabulary. Permissions are the strings shipped
+# modules declare (shown on the host community-warning screen);
+# slots name the host surfaces a module may claim. "slots" is
+# optional in the manifest — host v1 ignores it — but when present
+# it must use this vocabulary so typos fail here, not on a phone.
+KNOWN_PERMISSIONS = {
+    "biometric", "private-storage", "file-picker", "folder-picker",
+    "image-picker", "play-for-me", "item-menu", "theme",
+    "lan-server", "foreground-service", "network-state",
+}
+KNOWN_SLOTS = {"screen", "item-menu", "theme", "foreground-service"}
+KNOWN_FIELDS = {
+    "id", "name", "version", "versionCode", "contract", "author",
+    "entry", "description", "accent", "permissions", "slots",
+}
+# The only host types a module may reference. Everything else
+# under neel.nex.player (ModuleLoader, activities, SMB, player)
+# and org.videolan (libVLC) is a host internal.
+CONTRACT_TYPES = {
+    "neel.nex.player.modules.host.ModuleHost",
+    "neel.nex.player.modules.host.NexModule",
+}
+
+ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}\Z")
+ENTRY_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)+\Z")
+VERSION_RE = re.compile(r"[0-9]+(\.[0-9]+){0,3}([-.+][A-Za-z0-9.-]+)?\Z")
+ACCENT_RE = re.compile(r"#[0-9A-Fa-f]{6}\Z")
+ASSET_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+
+
+class Fail(Exception):
+    """One maker-facing validation/verification failure."""
+
+
+# ---------------------------------------------------------------- manifest
+def validate_manifest(m):
+    """Return list of warnings; raise Fail on any hard error."""
+    if not isinstance(m, dict):
+        raise Fail("manifest.json must be a JSON object")
+    warnings = ["unknown manifest field %r (host v1 ignores it)" % k
+                for k in sorted(set(m) - KNOWN_FIELDS)]
+
+    def req_str(field, max_len):
+        v = m.get(field)
+        if not isinstance(v, str) or not v.strip():
+            raise Fail("manifest.%s is required (non-empty string)" % field)
+        if len(v) > max_len:
+            raise Fail("manifest.%s exceeds %d chars" % (field, max_len))
+        return v
+
+    mid = req_str("id", 64)
+    if not ID_RE.match(mid):
+        raise Fail("manifest.id invalid %r (lowercase [a-z0-9._-], 2-64 chars)" % mid)
+    req_str("name", 80)
+    version = req_str("version", 32)
+    if not VERSION_RE.match(version):
+        raise Fail("manifest.version invalid %r (e.g. 1.0.3)" % version)
+    req_str("author", 80)
+
+    vc = m.get("versionCode")
+    if not isinstance(vc, int) or isinstance(vc, bool) or vc < 1:
+        raise Fail("manifest.versionCode must be an integer >= 1")
+    contract = m.get("contract")
+    if not isinstance(contract, int) or isinstance(contract, bool):
+        raise Fail("manifest.contract must be an integer")
+    if contract != CONTRACT_VERSION:
+        raise Fail("manifest.contract is %d, this kit/host speaks contract v%d"
+                   % (contract, CONTRACT_VERSION))
+
+    entry = req_str("entry", 200)
+    if not ENTRY_RE.match(entry):
+        raise Fail("manifest.entry invalid class name %r" % entry)
+    if entry in CONTRACT_TYPES or entry.startswith("neel.nex.player.modules.host."):
+        raise Fail("manifest.entry must be the module's own class, not a host type")
+    if entry.startswith("neel.nex.player.") and \
+            not entry.startswith("neel.nex.player.modules."):
+        raise Fail("manifest.entry %r is inside host internals "
+                   "(use your own package, e.g. com.example.mymodule)" % entry)
+
+    for field, known in (("permissions", KNOWN_PERMISSIONS),
+                         ("slots", KNOWN_SLOTS)):
+        v = m.get(field, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise Fail("manifest.%s must be a list of strings" % field)
+        if len(v) != len(set(v)):
+            raise Fail("manifest.%s has duplicates" % field)
+        bad = sorted(set(v) - known)
+        if bad:
+            raise Fail("manifest.%s unknown value(s) %s; contract v1 allows: %s"
+                       % (field, ", ".join(bad), ", ".join(sorted(known))))
+
+    desc = m.get("description", "")
+    if not isinstance(desc, str) or len(desc) > 500:
+        raise Fail("manifest.description must be a string <= 500 chars")
+    accent = m.get("accent", "")
+    if not isinstance(accent, str) or (accent and not ACCENT_RE.match(accent)):
+        raise Fail("manifest.accent must be \"#RRGGBB\" or omitted")
+    return warnings
+
+
+def parse_manifest(raw):
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise Fail("manifest.json too large (>%d bytes)" % MAX_MANIFEST_BYTES)
+    try:
+        m = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise Fail("manifest.json is not valid UTF-8 JSON: %s" % e)
+    return m, validate_manifest(m)
+
+
+# ---------------------------------------------------------------- artwork
+def validate_png(data, max_bytes, max_w, max_h, name):
+    if len(data) > max_bytes:
+        raise Fail("%s too large (%d > %d bytes)" % (name, len(data), max_bytes))
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        raise Fail("%s is not a PNG" % name)
+    w, h = struct.unpack(">II", data[16:24])
+    if w <= 0 or h <= 0 or w > max_w or h > max_h:
+        raise Fail("%s dimensions %dx%d exceed %dx%d" % (name, w, h, max_w, max_h))
+
+
+def validate_dex(data):
+    if len(data) < 112:
+        raise Fail("classes.dex missing or too small (%d bytes)" % len(data))
+    if not re.match(rb"dex\n[0-9]{3}\x00", data[:8]):
+        raise Fail("classes.dex has no dex magic header")
+
+
+# ------------------------------------------------------- forbidden references
+def _own_prefix(entry):
+    """Module's own package prefix, e.g. neel.nex.player.modules.vault."""
+    return entry.rsplit(".", 1)[0] if "." in entry else ""
+
+
+def _is_forbidden(fqcn, own):
+    if fqcn in CONTRACT_TYPES or any(
+            fqcn.startswith(t + "$") for t in CONTRACT_TYPES):
+        return False
+    if own and (fqcn == own or fqcn.startswith(own + ".")):
+        return False
+    return fqcn.startswith("neel.nex.player.") or \
+        fqcn.startswith("org.videolan.")
+
+
+def scan_source(text, own, where):
+    """Flag imports / fully-qualified refs to host internals in .java."""
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    hits = []
+    for fqcn in re.findall(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+", text):
+        # Trim trailing member access: keep checking shorter prefixes
+        # so neel.nex.player.ModuleLoader.foo still flags the class.
+        parts = fqcn.split(".")
+        for cut in range(len(parts), 2, -1):
+            cand = ".".join(parts[:cut])
+            if _is_forbidden(cand, own):
+                hits.append("%s: forbidden host-internal reference %s"
+                            % (where, cand))
+                break
+            if cand in CONTRACT_TYPES or (own and cand.startswith(own)):
+                break
+    return sorted(set(hits))
+
+
+def scan_dex(data, own):
+    """Flag host-internal type descriptors / dotted names in dex strings."""
+    hits = set()
+    for raw in re.findall(rb"[\x20-\x7e]{8,}", data):
+        s = raw.decode("ascii")
+        for desc in re.findall(r"L([A-Za-z_$][\w$/]*);", s):
+            fqcn = desc.replace("/", ".")
+            # Nested contract types arrive as ...ModuleHost$Palette.
+            base = fqcn.split("$")[0]
+            if _is_forbidden(base, own):
+                hits.add("classes.dex: forbidden host-internal type %s" % fqcn)
+        for fqcn in re.findall(r"neel\.nex\.player(?:\.[A-Za-z_$][\w$]*)+", s):
+            if _is_forbidden(fqcn.split("$")[0], own):
+                hits.add("classes.dex: forbidden host-internal reference %s" % fqcn)
+    return sorted(hits)
+
+
+# ---------------------------------------------------------------- RSA (stdlib)
+# Minimal DER + PKCS#1 v1.5 SHA256withRSA, byte-compatible with the
+# host (java.security.Signature) and openssl dgst -sign. Keys:
+# public = X.509 SubjectPublicKeyInfo DER (publickey.der in .nx),
+# private = PKCS#8 or PKCS#1 PEM on the maker's disk, never packed.
+_SHA256_DIGESTINFO = bytes.fromhex("3031300d060960864801650304020105000420")
+_RSA_OID = bytes.fromhex("06092a864886f70d010101")
+
+
+def _der_len(n):
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _der(tag, body):
+    return bytes([tag]) + _der_len(len(body)) + body
+
+
+def _der_int(x):
+    b = x.to_bytes(max(1, (x.bit_length() + 7) // 8), "big")
+    if b[0] & 0x80:
+        b = b"\x00" + b
+    return _der(0x02, b)
+
+
+def _read_der(data, off=0):
+    if off + 2 > len(data):
+        raise Fail("truncated DER key")
+    tag, first = data[off], data[off + 1]
+    off += 2
+    if first & 0x80:
+        count = first & 0x7F
+        if count == 0 or count > 4 or off + count > len(data):
+            raise Fail("invalid DER length in key")
+        length = int.from_bytes(data[off:off + count], "big")
+        off += count
+    else:
+        length = first
+    if off + length > len(data):
+        raise Fail("truncated DER key")
+    return tag, data[off:off + length], off + length
+
+
+def _der_ints(body):
+    out, off = [], 0
+    while off < len(body):
+        tag, val, off = _read_der(body, off)
+        if tag != 0x02:
+            raise Fail("expected INTEGER in RSA key")
+        out.append(int.from_bytes(val, "big"))
+    return out
+
+
+def spki_der(n, e):
+    alg = _der(0x30, _RSA_OID + b"\x05\x00")
+    pub = _der(0x30, _der_int(n) + _der_int(e))
+    return _der(0x30, alg + _der(0x03, b"\x00" + pub))
+
+
+def parse_spki(der):
+    tag, body, end = _read_der(der)
+    if tag != 0x30 or end != len(der):
+        raise Fail("publickey.der is not X.509 SubjectPublicKeyInfo")
+    tag, alg, off = _read_der(body)
+    if tag != 0x30 or not alg.startswith(_RSA_OID):
+        raise Fail("publickey.der is not an RSA key")
+    tag, bits, _ = _read_der(body, off)
+    if tag != 0x03 or not bits or bits[0] != 0:
+        raise Fail("publickey.der has no RSA public key bit string")
+    tag, pub, _ = _read_der(bits[1:])
+    if tag != 0x30:
+        raise Fail("publickey.der RSA key is malformed")
+    ints = _der_ints(pub)
+    if len(ints) != 2:
+        raise Fail("publickey.der RSA key is malformed")
+    n, e = ints
+    if n.bit_length() < MIN_RSA_BITS:
+        raise Fail("author RSA key too small (%d bits, need >= %d)"
+                   % (n.bit_length(), MIN_RSA_BITS))
+    if e < 3 or e % 2 == 0:
+        raise Fail("author RSA exponent is invalid")
+    return n, e
+
+
+def pkcs8_pem(n, e, d, p, q):
+    dp, dq = d % (p - 1), d % (q - 1)
+    qinv = pow(q, -1, p)
+    pkcs1 = _der(0x30, b"".join(_der_int(x)
+                                 for x in (0, n, e, d, p, q, dp, dq, qinv)))
+    alg = _der(0x30, _RSA_OID + b"\x05\x00")
+    der = _der(0x30, _der_int(0) + alg + _der(0x04, pkcs1))
+    b64 = base64.encodebytes(der).decode()
+    lines = "\n".join(b64[i:i + 64] for i in range(0, len(b64.strip()), 64))
+    return "-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n" % lines
+
+
+def parse_private_pem(text):
+    m = re.search(r"-----BEGIN (?:RSA )?PRIVATE KEY-----(.+?)-----END",
+                  text, re.S)
+    if not m:
+        raise Fail("private key file has no PEM PRIVATE KEY block")
+    try:
+        der = base64.b64decode(re.sub(r"\s", "", m.group(1)), validate=True)
+    except Exception:
+        raise Fail("private key PEM is not valid base64")
+    tag, body, _ = _read_der(der)
+    if tag != 0x30:
+        raise Fail("private key is malformed")
+    # PKCS#8 wraps PKCS#1 in an OCTET STRING; PKCS#1 is bare ints.
+    try:
+        ints = _der_ints(body)
+    except Fail:
+        ints = []
+    if len(ints) < 9:  # PKCS#8: version, algId, octet-string
+        off = 0
+        _, _, off = _read_der(body, off)
+        tag, alg, off = _read_der(body, off)
+        if tag != 0x30 or not alg.startswith(_RSA_OID):
+            raise Fail("private key is not RSA")
+        tag, octets, _ = _read_der(body, off)
+        if tag != 0x04:
+            raise Fail("private key is malformed")
+        tag, inner, _ = _read_der(octets)
+        if tag != 0x30:
+            raise Fail("private key is malformed")
+        ints = _der_ints(inner)
+    if len(ints) < 9 or ints[0] != 0:
+        raise Fail("private key is not a two-prime RSA key")
+    _, n, e, d, p, q = ints[:6]
+    if p * q != n or n.bit_length() < MIN_RSA_BITS:
+        raise Fail("private key is inconsistent or < %d bits" % MIN_RSA_BITS)
+    return n, e, d
+
+
+def _is_probable_prime(x, rounds=24):
+    if x < 2:
+        return False
+    for small in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if x % small == 0:
+            return x == small
+    d, r = x - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    for _ in range(rounds):
+        a = 2 + secrets.randbelow(x - 3)
+        y = pow(a, d, x)
+        if y in (1, x - 1):
+            continue
+        for _ in range(r - 1):
+            y = y * y % x
+            if y == x - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _gen_prime(bits):
+    while True:
+        cand = secrets.randbits(bits) | (1 << (bits - 1)) | 1
+        if _is_probable_prime(cand):
+            return cand
+
+
+def generate_key(bits):
+    if bits < MIN_RSA_BITS or bits % 2:
+        raise Fail("--bits must be even and >= %d" % MIN_RSA_BITS)
+    e = 65537
+    while True:
+        p, q = _gen_prime(bits // 2), _gen_prime(bits // 2)
+        if p == q:
+            continue
+        phi = (p - 1) * (q - 1)
+        if phi % e == 0:
+            continue
+        n = p * q
+        if n.bit_length() != bits:
+            continue
+        return n, e, pow(e, -1, phi), p, q
+
+
+def signed_payload(entries):
+    """Host order: manifest, dex, icon?, banner?, assets sorted."""
+    out = [entries["manifest.json"], entries["classes.dex"]]
+    for name in ("icon.png", "banner.png"):
+        if name in entries:
+            out.append(entries[name])
+    for name in sorted(k for k in entries if k.startswith("assets/")):
+        out.append(entries[name])
+    return b"".join(out)
+
+
+def rsa_sign(payload, n, d):
+    digest = _SHA256_DIGESTINFO + hashlib.sha256(payload).digest()
+    k = (n.bit_length() + 7) // 8
+    if k < len(digest) + 11:
+        raise Fail("RSA key too small to sign")
+    em = b"\x00\x01" + b"\xff" * (k - len(digest) - 3) + b"\x00" + digest
+    return pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big")
+
+
+def rsa_verify(payload, sig, n, e):
+    k = (n.bit_length() + 7) // 8
+    if len(sig) != k or int.from_bytes(sig, "big") >= n:
+        return False
+    em = pow(int.from_bytes(sig, "big"), e, n).to_bytes(k, "big")
+    digest = _SHA256_DIGESTINFO + hashlib.sha256(payload).digest()
+    expected = b"\x00\x01" + b"\xff" * (k - len(digest) - 3) + b"\x00" + digest
+    return secrets.compare_digest(em, expected)
+
+
+def fingerprint(pub_der):
+    return hashlib.sha256(pub_der).hexdigest()
+
+
+# ---------------------------------------------------------------- package
+FIXED_ENTRIES = {"manifest.json", "classes.dex", "icon.png", "banner.png",
+                 "publickey.der", "signature.bin"}
+
+
+def check_entry_name(name):
+    if name in FIXED_ENTRIES:
+        return
+    if name.startswith("assets/") and ASSET_RE.match(name[len("assets/"):]):
+        return
+    raise Fail("unexpected entry in module: %r (allowed: %s, assets/<name>)"
+               % (name, ", ".join(sorted(FIXED_ENTRIES))))
+
+
+def validate_entries(entries, require_signed):
+    """Full package check. Returns (manifest, warnings, fingerprint|None)."""
+    total = sum(len(v) for v in entries.values())
+    if total > MAX_BYTES or len(entries) > MAX_ENTRIES:
+        raise Fail("module too large (%d bytes / %d entries)" % (total, len(entries)))
+    for name in entries:
+        check_entry_name(name)
+    if "manifest.json" not in entries:
+        raise Fail("module has no manifest.json")
+    if "classes.dex" not in entries:
+        raise Fail("module has no classes.dex")
+    if len(entries["manifest.json"]) > MAX_MANIFEST_BYTES:
+        raise Fail("manifest.json too large (>%d bytes)" % MAX_MANIFEST_BYTES)
+    validate_dex(entries["classes.dex"])
+    if "icon.png" in entries:
+        validate_png(entries["icon.png"], MAX_ICON_BYTES, 1024, 1024, "icon.png")
+    if "banner.png" in entries:
+        validate_png(entries["banner.png"], MAX_BANNER_BYTES, 2048, 1024,
+                     "banner.png")
+    assets = {k: v for k, v in entries.items() if k.startswith("assets/")}
+    for name, data in assets.items():
+        if not data or len(data) > MAX_ASSET_BYTES:
+            raise Fail("asset %s empty or > %d bytes" % (name, MAX_ASSET_BYTES))
+    if sum(len(v) for v in assets.values()) > MAX_ASSETS_TOTAL:
+        raise Fail("assets total > %d bytes" % MAX_ASSETS_TOTAL)
+
+    fp = None
+    if require_signed:
+        if "publickey.der" not in entries:
+            raise Fail("module has no author public key (publickey.der)")
+        if "signature.bin" not in entries:
+            raise Fail("module is not signed (no signature.bin)")
+    if "publickey.der" in entries or "signature.bin" in entries:
+        if "publickey.der" not in entries or "signature.bin" not in entries:
+            raise Fail("publickey.der and signature.bin must come together")
+        n, e = parse_spki(entries["publickey.der"])
+        if not rsa_verify(signed_payload(entries), entries["signature.bin"], n, e):
+            raise Fail("signature does not match — file was tampered with "
+                       "(or signed over different bytes)")
+        fp = fingerprint(entries["publickey.der"])
+    # Signature first (like the host), then trust the manifest
+    # enough to parse it and scan the dex against its entry.
+    manifest, warnings = parse_manifest(entries["manifest.json"])
+    hits = scan_dex(entries["classes.dex"], _own_prefix(manifest["entry"]))
+    if hits:
+        raise Fail("\n".join(hits))
+    return manifest, warnings, fp
+
+
+def read_nx(path):
+    if os.path.getsize(path) > MAX_BYTES:
+        raise Fail("module file too large (>%d bytes)" % MAX_BYTES)
+    entries = {}
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            if len(infos) > MAX_ENTRIES:
+                raise Fail("module has too many entries")
+            for info in infos:
+                if info.filename in entries:
+                    raise Fail("duplicate entry in module: %s" % info.filename)
+                if info.file_size > MAX_BYTES:
+                    raise Fail("entry too large: %s" % info.filename)
+                entries[info.filename] = z.read(info.filename)
+    except zipfile.BadZipFile:
+        raise Fail("%s is not a .nx (zip) file" % path)
+    return entries
+
+
+def read_dir(path):
+    """Package dir (manifest.json + classes.dex [+ artwork/assets])
+    or source dir (manifest.json + .java sources, no dex yet)."""
+    entries, sources = {}, []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in (".git", "build")]
+        for f in files:
+            full = os.path.join(root, f)
+            rel = os.path.relpath(full, path).replace(os.sep, "/")
+            if f.endswith(".java"):
+                sources.append(full)
+            elif rel in FIXED_ENTRIES or rel.startswith("assets/"):
+                with open(full, "rb") as fh:
+                    entries[rel] = fh.read(MAX_BYTES + 1)
+    return entries, sources
+
+
+def validate_path(path):
+    if os.path.isdir(path):
+        entries, sources = read_dir(path)
+        if "manifest.json" not in entries:
+            raise Fail("%s has no manifest.json" % path)
+        manifest, warnings = parse_manifest(entries["manifest.json"])
+        own = _own_prefix(manifest["entry"])
+        hits = []
+        for src in sources:
+            with open(src, encoding="utf-8", errors="replace") as fh:
+                hits += scan_source(fh.read(), own,
+                                    os.path.relpath(src, path))
+        if hits:
+            raise Fail("\n".join(sorted(set(hits))))
+        if "classes.dex" in entries:
+            m2, w2, fp = validate_entries(entries, require_signed=False)
+            return m2, warnings + w2, fp, ("signed" if fp else "unsigned package dir")
+        if not sources:
+            raise Fail("%s has neither classes.dex nor .java sources" % path)
+        return manifest, warnings, None, "source dir (%d .java)" % len(sources)
+    entries = read_nx(path)
+    manifest, warnings, fp = validate_entries(entries, require_signed=True)
+    return manifest, warnings, fp, "signed .nx"
+
+
+# ---------------------------------------------------------------- commands
+def _print_manifest(m):
+    for field in ("id", "name", "version", "versionCode", "contract",
+                  "author", "entry", "description", "accent",
+                  "permissions", "slots"):
+        if field in m:
+            print("%s: %s" % (field, m[field]))
+
+
+def cmd_keygen(args):
+    n, e, d, p, q = generate_key(args.bits)
+    priv, pub = args.out_prefix + "-private.pem", args.out_prefix + "-public.der"
+    for path in (priv, pub):
+        if os.path.exists(path) and not args.force:
+            raise Fail("%s exists (use --force to overwrite a signing key)" % path)
+    with open(priv, "w") as fh:
+        fh.write(pkcs8_pem(n, e, d, p, q))
+    os.chmod(priv, 0o600)
+    der = spki_der(n, e)
+    with open(pub, "wb") as fh:
+        fh.write(der)
+    print("wrote %s (KEEP PRIVATE — it is your author identity)" % priv)
+    print("wrote %s" % pub)
+    print("fingerprint: %s" % fingerprint(der))
+    return 0
+
+
+def cmd_validate(args):
+    manifest, warnings, fp, kind = validate_path(args.path)
+    for w in warnings:
+        print("warning: %s" % w)
+    print("OK %s %s (%s, contract v%d)" % (manifest["id"], manifest["version"],
+                                           kind, manifest["contract"]))
+    if fp:
+        print("fingerprint: %s" % fp)
+    return 0
+
+
+def cmd_inspect(args):
+    entries = read_nx(args.path)
+    # Print what is there even when verification then fails, so a
+    # tampered file can still be identified before it is refused.
+    if "manifest.json" in entries:
+        try:
+            _print_manifest(json.loads(entries["manifest.json"].decode("utf-8")))
+        except Exception as exc:
+            print("manifest.json: unreadable (%s)" % exc)
+    if "publickey.der" in entries:
+        print("fingerprint: %s" % fingerprint(entries["publickey.der"]))
+    print("entries:")
+    for name in sorted(entries):
+        print("  %-24s %8d bytes" % (name, len(entries[name])))
+    manifest, warnings, fp = validate_entries(entries, require_signed=True)
+    for w in warnings:
+        print("warning: %s" % w)
+    print("signature: valid (SHA256withRSA)")
+    print("OK %s %s" % (manifest["id"], manifest["version"]))
+    return 0
+
+
+def cmd_sign(args):
+    if not os.path.isdir(args.path):
+        raise Fail("sign takes a package directory (manifest.json + "
+                   "classes.dex [+ icon.png/banner.png/assets/])")
+    entries, _ = read_dir(args.path)
+    entries.pop("publickey.der", None)
+    entries.pop("signature.bin", None)
+    # Validate everything except the signature before signing, so a
+    # bad package is never blessed with a valid signature.
+    manifest, warnings, _ = validate_entries(entries, require_signed=False)
+    for w in warnings:
+        print("warning: %s" % w)
+    if args.generate_key:
+        key_args = argparse.Namespace(bits=args.bits,
+                                      out_prefix=args.generate_key,
+                                      force=False)
+        cmd_keygen(key_args)
+        args.key = args.generate_key + "-private.pem"
+    if not args.key:
+        raise Fail("sign needs --key author-private.pem "
+                   "(or --generate-key author to create one)")
+    with open(args.key) as fh:
+        n, e, d = parse_private_pem(fh.read())
+    der = spki_der(n, e)
+    entries["publickey.der"] = der
+    entries["signature.bin"] = rsa_sign(signed_payload(entries), n, d)
+    # Re-verify the exact bytes being written.
+    validate_entries(entries, require_signed=True)
+
+    out = args.out or "%s-%s.nx" % (manifest["id"].rsplit(".", 1)[-1],
+                                     manifest["version"])
+    order = ["manifest.json", "classes.dex", "icon.png", "banner.png"]
+    order += sorted(k for k in entries if k.startswith("assets/"))
+    order += ["publickey.der", "signature.bin"]
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in order:
+            if name in entries:
+                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, entries[name])
+    print("wrote %s (%d bytes)" % (out, os.path.getsize(out)))
+    print("fingerprint: %s" % fingerprint(der))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="nxpack", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("keygen", help="generate an author RSA key pair")
+    p.add_argument("--bits", type=int, default=3072)
+    p.add_argument("--out-prefix", default="author")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_keygen)
+    p = sub.add_parser("validate", help="validate a .nx, package dir or source dir")
+    p.add_argument("path")
+    p.set_defaults(fn=cmd_validate)
+    p = sub.add_parser("inspect", help="print manifest, fingerprint, entries; verify")
+    p.add_argument("path")
+    p.set_defaults(fn=cmd_inspect)
+    p = sub.add_parser("sign", help="sign a package directory into a .nx")
+    p.add_argument("path")
+    p.add_argument("--key", help="author private key PEM (PKCS#8/PKCS#1)")
+    p.add_argument("--generate-key", metavar="PREFIX",
+                   help="generate PREFIX-private.pem/-public.der first")
+    p.add_argument("--bits", type=int, default=3072)
+    p.add_argument("--out", help="output .nx path")
+    p.set_defaults(fn=cmd_sign)
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(args)
+    except Fail as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

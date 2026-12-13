@@ -1,0 +1,7 @@
+// Pull the ModuleKit Gradle plugin in as a composite build — no
+// network, no plugin portal. If you copy this template out of the
+// kit, point includeBuild at wherever you put plugin/.
+pluginManagement {
+    includeBuild '../../plugin'
+}
+rootProject.name = 'hello-module'

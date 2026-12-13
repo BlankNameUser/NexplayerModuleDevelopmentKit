@@ -1,0 +1,25 @@
+# Signing keys are author identity — never commit them.
+# (The public key travels inside each signed .nx as publickey.der.)
+*.pem
+*.key
+*.keystore
+*.jks
+*-private.*
+.dev-key/
+keys/
+
+# Build output
+build/
+.gradle/
+*.class
+local.properties
+__pycache__/
+
+# Packed modules are build output — except the labelled dev examples
+*.nx
+!examples/*.nx
+
+# Editor / OS noise
+.idea/
+*.iml
+.DS_Store
