@@ -88,7 +88,12 @@ packages, and there is no TV module surface to target.
   `neel.nex.player.modules.host`. Reaching for internals by
   reflection, importing other host packages, or bundling copies
   of the contract classes breaks the rules and, for bundled
-  contract classes, the load itself.
+  contract classes, the load itself. These are rules, not walls:
+  module code runs in the host process (see
+  [Trust, signing and isolation](#trust-signing-and-isolation)),
+  so the host cannot technically stop a module that breaks them.
+  The official review and the community warning screen exist
+  for that reason.
 - **No drawer/launcher bitmap.** Android launcher icons must be
   resources inside the APK, so neither a signed asset nor a
   user-loaded image can become the app-drawer icon — a platform
@@ -111,7 +116,10 @@ packages, and there is no TV module surface to target.
 - Every package is signed (`SHA256withRSA` over manifest, dex,
   artwork and assets) and verified on install and on every
   load; a bad signature, malformed entry or oversized package
-  is refused and nothing is installed half-way.
+  is refused and nothing is installed half-way. Signature v2
+  (`signature-v2.bin`) also signs every entry's name and length;
+  see the guide's [Signing](GUIDE.md#signing-key-backup-and-author-pinning)
+  section for when to use it.
 - The author key fingerprint (SHA-256 of `publickey.der`) is
   **pinned to the module id on first install**. Updates must
   use the same key or they are refused. Losing the private key

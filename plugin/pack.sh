@@ -3,6 +3,7 @@
 #
 #   plugin/pack.sh <module-dir> [--out file.nx] [--key private.pem]
 #                  [--pub public.der] [--api api.jar] [--android-jar path]
+#                  [--v2]
 #
 # Module dir layout:
 #   manifest.json            (id/name/version/versionCode/contract/entry/...)
@@ -13,7 +14,10 @@
 #
 # Signing: SHA256withRSA over manifest.json + classes.dex + icon.png? +
 # banner.png? + assets in sorted bare-name order — exactly what the host
-# NxPackage verifier checks. With no --key, a DEV key is generated once in
+# NxPackage verifier checks. --v2 (or "signing": 2 in manifest.json) also
+# writes signature-v2.bin, which signs every entry's name, length and
+# SHA-256; hosts older than the v2 verifier refuse such packages. With no
+# --key, a DEV key is generated once in
 # <module-dir>/.dev-key/ (never ship/commit it; first install pins your
 # author fingerprint, so releases must keep the same key).
 #
@@ -27,7 +31,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 KIT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-MODULE_DIR="" OUT="" KEY="" PUB="" API_JAR="${NEXMODULE_API_JAR:-}" ANDROID_JAR_ARG=""
+MODULE_DIR="" OUT="" KEY="" PUB="" API_JAR="${NEXMODULE_API_JAR:-}" ANDROID_JAR_ARG="" V2=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT="$2"; shift 2;;
@@ -35,7 +39,8 @@ while [ $# -gt 0 ]; do
     --pub) PUB="$2"; shift 2;;
     --api) API_JAR="$2"; shift 2;;
     --android-jar) ANDROID_JAR_ARG="$2"; shift 2;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0;;
+    --v2) V2=1; shift;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0;;
     *) if [ -z "$MODULE_DIR" ]; then MODULE_DIR="$1"; else echo "unexpected arg: $1" >&2; exit 2; fi; shift;;
   esac
 done
@@ -170,7 +175,22 @@ if [ -z "$PUB" ]; then
 fi
 cp "$PUB" "$WORK/pkg/publickey.der"
 cat "${SIGN_FILES[@]}" | openssl dgst -sha256 -sign "$KEY" > "$WORK/pkg/signature.bin"
-ENTRIES+=(publickey.der signature.bin)
+ENTRIES+=(publickey.der)
+
+# --- signature v2: "NXSIG2\n" + "name length sha256" per entry, sorted ----
+if grep -Eq '"signing"[[:space:]]*:[[:space:]]*2' "$WORK/pkg/manifest.json"; then V2=1; fi
+if [ "$V2" = 1 ]; then
+  {
+    printf 'NXSIG2\n'
+    printf '%s\n' "${ENTRIES[@]}" | LC_ALL=C sort | while IFS= read -r e; do
+      printf '%s %s %s\n' "$e" "$(wc -c < "$WORK/pkg/$e" | tr -d ' ')" \
+        "$(sha256sum "$WORK/pkg/$e" | cut -d' ' -f1)"
+    done
+  } > "$WORK/v2.txt"
+  openssl dgst -sha256 -sign "$KEY" -out "$WORK/pkg/signature-v2.bin" "$WORK/v2.txt"
+  ENTRIES+=(signature-v2.bin)
+fi
+ENTRIES+=(signature.bin)
 
 rm -f "$OUT"
 (cd "$WORK/pkg" && zip -q -X "$OUT" "${ENTRIES[@]}")

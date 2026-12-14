@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NXPACK = os.path.join(ROOT, "nxpack")
@@ -23,14 +24,21 @@ exec(compile(open(NXPACK).read(), NXPACK, "exec"), nx.__dict__)
 
 
 def fake_dex(extra=b""):
-    # Minimal header satisfying nxpack/host size+magic checks, with
-    # embedded strings for the forbidden-reference scan.
-    return b"dex\n035\x00" + b"\x00" * 104 + extra
+    # Minimal header satisfying nxpack/host magic, size and Adler-32
+    # checks, with embedded strings for the forbidden-reference scan.
+    body = bytearray(b"dex\n035\x00" + b"\x00" * 104 + extra)
+    struct.pack_into("<I", body, 32, len(body))
+    struct.pack_into("<I", body, 8, zlib.adler32(bytes(body[12:])) & 0xFFFFFFFF)
+    return bytes(body)
 
 
 def png(w, h):
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00" * 16
+    return (b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr
+            + b"\x00" * 4 + struct.pack(">I", 0) + b"IEND" + b"\xaeB`\x82")
+
+
+JPEG = b"\xff\xd8\xff\xe0fake\xff\xd9"
 
 
 MANIFEST = {
@@ -82,7 +90,7 @@ class NxpackTest(unittest.TestCase):
     def test_sign_validate_inspect_roundtrip(self):
         pkg = make_pkg(os.path.join(self.tmp, "pkg1"),
                        extra={"icon.png": png(64, 64),
-                              "assets/wallpaper.jpg": b"\xff\xd8fake"})
+                              "assets/wallpaper.jpg": JPEG})
         nxfile = self.sign(pkg)
         r = self.run_cli("validate", nxfile)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -171,6 +179,72 @@ class NxpackTest(unittest.TestCase):
                    "classes.dex": fake_dex(), "evil.sh": b"x"}
         with self.assertRaises(nx.Fail):
             nx.validate_entries(entries, require_signed=False)
+
+    # ---- entry boundaries and signature v2 (VAPT, Dec 2026) ----
+
+    def entries_of(self, path):
+        with zipfile.ZipFile(path) as z:
+            return {n: z.read(n) for n in z.namelist()}
+
+    def write_nx(self, name, entries):
+        path = os.path.join(self.tmp, name)
+        with zipfile.ZipFile(path, "w") as z:
+            for n, d in entries.items():
+                z.writestr(n, d)
+        return path
+
+    def art_pkg(self, name, manifest=None):
+        return make_pkg(os.path.join(self.tmp, name), manifest=manifest,
+                        extra={"icon.png": png(64, 64),
+                               "banner.png": png(128, 64),
+                               "assets/a.png": png(8, 8),
+                               "assets/b.png": png(16, 16)})
+
+    def test_v1_shifted_boundary_refused(self):
+        e = self.entries_of(self.sign(self.art_pkg("pkg6"), "shift.nx"))
+        # Same signed byte stream, split differently: the icon's
+        # bytes moved into the banner entry.
+        bad = dict(e)
+        bad["banner.png"] = bad.pop("icon.png") + e["banner.png"]
+        r = self.run_cli("validate", self.write_nx("shift-bad.nx", bad))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("banner.png", r.stderr)
+
+    def test_v2_roundtrip_and_rename_refused(self):
+        pkg = self.art_pkg("pkg7")
+        out = os.path.join(self.tmp, "v2.nx")
+        r = self.run_cli("sign", pkg, "--key", self.priv, "--out", out, "--v2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = self.entries_of(out)
+        self.assertIn("signature-v2.bin", e)
+        self.assertIn("signature.bin", e)  # older hosts
+        r = self.run_cli("inspect", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Renaming keeps the v1 byte stream but breaks v2.
+        bad = dict(e)
+        bad["assets/c.png"] = bad.pop("assets/b.png")
+        r = self.run_cli("validate", self.write_nx("v2-renamed.nx", bad))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("tampered", r.stderr)
+
+    def test_signing_2_requires_v2(self):
+        pkg = self.art_pkg("pkg8", manifest=dict(MANIFEST, signing=2))
+        out = self.sign(pkg, "req.nx")  # signing:2 adds v2 without --v2
+        e = self.entries_of(out)
+        self.assertIn("signature-v2.bin", e)
+        del e["signature-v2.bin"]
+        r = self.run_cli("validate", self.write_nx("req-stripped.nx", e))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("signature v2", r.stderr)
+        with self.assertRaises(nx.Fail):
+            nx.validate_manifest(dict(MANIFEST, signing=3))
+
+    def test_example_packages_still_valid(self):
+        examples = os.path.join(ROOT, "examples")
+        for f in sorted(os.listdir(examples)):
+            if f.endswith(".nx"):
+                r = self.run_cli("validate", os.path.join(examples, f))
+                self.assertEqual(r.returncode, 0, f + ": " + r.stderr)
 
 
 if __name__ == "__main__":
