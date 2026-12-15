@@ -7,8 +7,12 @@ pinning, publishing, and the install / update / delete
 lifecycle — plus a troubleshooting table for the failures
 authors actually hit.
 
-A module is isolated code loaded by the host through a separate
-class loader whose parent is the app class loader. The contract
+A module is code loaded by the host through a separate class
+loader whose parent is the app class loader. It runs in the
+host's process with the host's permissions: the contract below
+is the agreed boundary, not an operating-system sandbox, so
+installing a module means trusting its author (see
+[LIMITS.md](LIMITS.md#trust-signing-and-isolation)). The contract
 types (`ModuleHost`, `NexModule`, package
 `neel.nex.player.modules.host`) are shared between host and
 module; module classes never enter the APK, and the module never
@@ -55,7 +59,8 @@ else, or a duplicate entry, is refused:
 | `manifest.json` | yes | See [manifest contract](#manifest-contract) |
 | `classes.dex` | yes | Single dex with the module's classes |
 | `publickey.der` | yes | Author RSA public key, X.509 DER |
-| `signature.bin` | yes | `SHA256withRSA` signature (see [Signing](#signing-key-backup-and-author-pinning)) |
+| `signature.bin` | yes* | `SHA256withRSA` signature v1 (see [Signing](#signing-key-backup-and-author-pinning)) |
+| `signature-v2.bin` | no* | Signature v2: names and lengths signed too. Needs a host with the v2 verifier (after 5.0.21); *a v2-only package may omit `signature.bin` |
 | `icon.png` | no | PNG, ≤ 512 KiB, ≤ 1024×1024 |
 | `banner.png` | no | PNG, ≤ 2 MiB, ≤ 2048×1024 |
 | `assets/<name>` | no | Signed asset files (e.g. theme artwork) |
@@ -782,6 +787,28 @@ signature is required. The host verifies on install and on
 every load, so a tampered or mis-signed file fails closed
 rather than running. The author fingerprint is the SHA-256 hex
 of `publickey.der`.
+
+v1 joins the entries without their names or lengths, so the
+signature alone would not notice bytes moved from one entry to
+the next. Every package is therefore also checked for shape: the
+dex header's size and checksum must match the entry, each PNG
+must end exactly at its `IEND` chunk and each JPEG at its end
+marker, and `manifest.json` must be one JSON object with nothing
+around it. Keep artwork as clean PNG/JPEG files with no trailing
+bytes.
+
+**Signature v2** (`signature-v2.bin`) closes this fully. It is
+`SHA256withRSA` over the text `NXSIG2` plus a newline, then one
+line per entry (every entry except the two signature files),
+sorted by full entry name: `<name> <length> <sha256 hex>` and a
+newline. A host with the v2 verifier checks v2 whenever it is
+present and ignores `signature.bin`. Add it with
+`nxpack sign … --v2` or `pack.sh … --v2`; setting
+`"signing": 2` in the manifest does the same and also makes the
+host refuse the package if `signature-v2.bin` is ever stripped.
+NexPlayer 5.0.21 and older refuse unknown entries, so they
+cannot open a package that carries `signature-v2.bin`: keep v1
+only until your users have a host with the v2 verifier.
 
 ### Generate a release key
 

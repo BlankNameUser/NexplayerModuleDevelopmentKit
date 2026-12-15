@@ -14,11 +14,17 @@ packages.
 
 The boundary is deliberate and narrow. A module is managed
 code in a single dex — no native `.so`, no Android components
-or permissions of its own, nothing exported — and it reaches
-the player only through the contract slots above: no SMB
-credentials, vault keys, playback-engine access or other host
-internals, and no app-drawer/launcher bitmap (a platform limit;
-user images apply in-app). Manifest `permissions` are a
+or permissions of its own, nothing exported — and the contract
+reaches the player only through the slots above: it offers no
+SMB credentials, vault keys, playback-engine access or other
+host internals, and no app-drawer/launcher bitmap (a platform
+limit; user images apply in-app). That boundary is a contract,
+not a sandbox: module code runs inside the NexPlayer process
+with the app's permissions and files, so a module that breaks
+the rules (reflection, for example) is not technically stopped.
+What protects users is the signature, author pinning and, for
+every non-official author, the warning screen before install —
+installing a community module means trusting its author. Manifest `permissions` are a
 disclosure list shown before install, not a grant. Packages
 are capped (64 MiB total; artwork and asset caps in the guide),
 `contract` must equal `1` exactly or the package is refused,

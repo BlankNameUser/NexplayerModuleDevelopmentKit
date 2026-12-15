@@ -10,7 +10,7 @@ d8-dex only your module classes, sign
 ```sh
 plugin/pack.sh <module-dir> [--out file.nx] [--key private.pem]
                [--pub public.der] [--api nexmodule-api.jar]
-               [--android-jar path]
+               [--android-jar path] [--v2]
 ```
 
 Needs JDK 17+, Android SDK (`ANDROID_HOME`, platform + build-tools

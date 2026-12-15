@@ -8,14 +8,25 @@ decides acceptance, and adds maker-side checks the host cannot do
 
 .nx = zip: manifest.json, classes.dex, publickey.der (RSA SPKI),
 signature.bin (SHA256withRSA over manifest+dex+icon?+banner?+
-assets sorted by bare name), optional icon.png / banner.png /
+assets sorted by bare name), optional signature-v2.bin
+(SHA256withRSA over "NXSIG2\n" + one "name length sha256" line
+per entry, sorted by name), optional icon.png / banner.png /
 assets/<name>. Tampering with any signed byte fails verification.
+
+v1 joins the entries without names or lengths, so every package
+is also checked for shape: dex size and checksum match its
+header, each PNG ends at IEND, each JPEG at EOI, the manifest is
+one JSON object. v2 signs names and lengths directly. Hosts from
+5.0.21 on refuse unknown entries, so they cannot open a package
+that carries signature-v2.bin; sign with --v2 (or set
+"signing": 2 in the manifest, which also makes v2 mandatory)
+only for hosts that support it.
 
 Commands:
   nxpack keygen [--bits 3072] [--out-prefix author]
   nxpack validate <module.nx | package-dir | source-dir>
-  nxpack sign <package-dir> --key author-private.pem [--out m.nx]
-  nxpack sign <package-dir> --generate-key author [--out m.nx]
+  nxpack sign <package-dir> --key author-private.pem [--out m.nx] [--v2]
+  nxpack sign <package-dir> --generate-key author [--out m.nx] [--v2]
   nxpack inspect <module.nx>
 
 Exit code 0 = ok, 1 = validation/verification failure, 2 = usage.
@@ -30,6 +41,7 @@ import secrets
 import struct
 import sys
 import zipfile
+import zlib
 
 # ---------------------------------------------------------------- limits
 # Mirror NxPackage constants in the host; do not loosen here, the
@@ -57,7 +69,7 @@ KNOWN_PERMISSIONS = {
 KNOWN_SLOTS = {"screen", "item-menu", "theme", "foreground-service"}
 KNOWN_FIELDS = {
     "id", "name", "version", "versionCode", "contract", "author",
-    "entry", "description", "accent", "permissions", "slots",
+    "entry", "description", "accent", "permissions", "slots", "signing",
 }
 # The only host types a module may reference. Everything else
 # under neel.nex.player (ModuleLoader, activities, SMB, player)
@@ -135,6 +147,10 @@ def validate_manifest(m):
             raise Fail("manifest.%s unknown value(s) %s; contract v1 allows: %s"
                        % (field, ", ".join(bad), ", ".join(sorted(known))))
 
+    signing = m.get("signing", 1)
+    if signing not in (1, 2) or isinstance(signing, bool):
+        raise Fail("manifest.signing must be 1 or 2 (2 = signature v2 required)")
+
     desc = m.get("description", "")
     if not isinstance(desc, str) or len(desc) > 500:
         raise Fail("manifest.description must be a string <= 500 chars")
@@ -163,6 +179,51 @@ def validate_png(data, max_bytes, max_w, max_h, name):
     w, h = struct.unpack(">II", data[16:24])
     if w <= 0 or h <= 0 or w > max_w or h > max_h:
         raise Fail("%s dimensions %dx%d exceed %dx%d" % (name, w, h, max_w, max_h))
+
+
+def check_png_chunks(data, name):
+    """IEND must end exactly at the last byte (mirrors the host)."""
+    p = 8
+    while p + 12 <= len(data):
+        n = struct.unpack(">I", data[p:p + 4])[0]
+        ctype = data[p + 4:p + 8]
+        p += 12 + n
+        if ctype == b"IEND":
+            if p != len(data):
+                raise Fail("%s has data after the image end" % name)
+            return
+    raise Fail("%s is truncated (no IEND)" % name)
+
+
+def check_asset_shape(data, name):
+    if data[:4] == b"\x89PNG":
+        check_png_chunks(data, name)
+    elif data[:2] == b"\xff\xd8":
+        if len(data) < 4 or data[2:3] != b"\xff" or data[-2:] != b"\xff\xd9":
+            raise Fail("%s is not a complete JPEG" % name)
+
+
+def check_dex_shape(data):
+    size, = struct.unpack("<I", data[32:36])
+    if size != len(data):
+        raise Fail("classes.dex size %d does not match its header (%d)"
+                   % (len(data), size))
+    checksum, = struct.unpack("<I", data[8:12])
+    if zlib.adler32(data[12:]) & 0xFFFFFFFF != checksum:
+        raise Fail("classes.dex checksum does not match its header")
+
+
+def check_shapes(entries):
+    """Boundary checks the v1 signature cannot give (mirrors host)."""
+    text = entries["manifest.json"].decode("utf-8", "replace").strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        raise Fail("manifest.json must be exactly one JSON object")
+    check_dex_shape(entries["classes.dex"])
+    for name in ("icon.png", "banner.png"):
+        if name in entries:
+            check_png_chunks(entries[name], name)
+    for name in sorted(k for k in entries if k.startswith("assets/")):
+        check_asset_shape(entries[name], name)
 
 
 def validate_dex(data):
@@ -420,6 +481,19 @@ def signed_payload(entries):
     return b"".join(out)
 
 
+SIGNATURE_FILES = ("signature.bin", "signature-v2.bin")
+
+
+def v2_payload(entries):
+    """Host NxPackage.v2SignedText: header, then "name len sha256"
+    per entry (signature files excluded) in sorted name order."""
+    lines = ["NXSIG2\n"]
+    for name in sorted(k for k in entries if k not in SIGNATURE_FILES):
+        data = entries[name]
+        lines.append("%s %d %s\n" % (name, len(data), hashlib.sha256(data).hexdigest()))
+    return "".join(lines).encode("utf-8")
+
+
 def rsa_sign(payload, n, d):
     digest = _SHA256_DIGESTINFO + hashlib.sha256(payload).digest()
     k = (n.bit_length() + 7) // 8
@@ -445,7 +519,7 @@ def fingerprint(pub_der):
 
 # ---------------------------------------------------------------- package
 FIXED_ENTRIES = {"manifest.json", "classes.dex", "icon.png", "banner.png",
-                 "publickey.der", "signature.bin"}
+                 "publickey.der", "signature.bin", "signature-v2.bin"}
 
 
 def check_entry_name(name):
@@ -484,22 +558,33 @@ def validate_entries(entries, require_signed):
         raise Fail("assets total > %d bytes" % MAX_ASSETS_TOTAL)
 
     fp = None
+    has_sig = any(s in entries for s in SIGNATURE_FILES)
     if require_signed:
         if "publickey.der" not in entries:
             raise Fail("module has no author public key (publickey.der)")
-        if "signature.bin" not in entries:
+        if not has_sig:
             raise Fail("module is not signed (no signature.bin)")
-    if "publickey.der" in entries or "signature.bin" in entries:
-        if "publickey.der" not in entries or "signature.bin" not in entries:
-            raise Fail("publickey.der and signature.bin must come together")
+    if "publickey.der" in entries or has_sig:
+        if "publickey.der" not in entries or not has_sig:
+            raise Fail("publickey.der and a signature must come together")
         n, e = parse_spki(entries["publickey.der"])
-        if not rsa_verify(signed_payload(entries), entries["signature.bin"], n, e):
+        # Like the host: a present v2 signature decides; v1 is only
+        # checked when there is no v2.
+        if "signature-v2.bin" in entries:
+            ok = rsa_verify(v2_payload(entries), entries["signature-v2.bin"], n, e)
+        else:
+            ok = rsa_verify(signed_payload(entries), entries["signature.bin"], n, e)
+        if not ok:
             raise Fail("signature does not match — file was tampered with "
                        "(or signed over different bytes)")
         fp = fingerprint(entries["publickey.der"])
-    # Signature first (like the host), then trust the manifest
-    # enough to parse it and scan the dex against its entry.
+    # Signature first (like the host), then entry shapes, then trust
+    # the manifest enough to parse it and scan the dex against its entry.
+    check_shapes(entries)
     manifest, warnings = parse_manifest(entries["manifest.json"])
+    if fp and manifest.get("signing", 1) == 2 and "signature-v2.bin" not in entries:
+        raise Fail("manifest requires signature v2 but signature-v2.bin is "
+                   "missing — file was tampered with")
     hits = scan_dex(entries["classes.dex"], _own_prefix(manifest["entry"]))
     if hits:
         raise Fail("\n".join(hits))
@@ -634,7 +719,8 @@ def cmd_sign(args):
                    "classes.dex [+ icon.png/banner.png/assets/])")
     entries, _ = read_dir(args.path)
     entries.pop("publickey.der", None)
-    entries.pop("signature.bin", None)
+    for s in SIGNATURE_FILES:
+        entries.pop(s, None)
     # Validate everything except the signature before signing, so a
     # bad package is never blessed with a valid signature.
     manifest, warnings, _ = validate_entries(entries, require_signed=False)
@@ -654,6 +740,9 @@ def cmd_sign(args):
     der = spki_der(n, e)
     entries["publickey.der"] = der
     entries["signature.bin"] = rsa_sign(signed_payload(entries), n, d)
+    if args.v2 or manifest.get("signing", 1) == 2:
+        entries["signature-v2.bin"] = rsa_sign(v2_payload(entries), n, d)
+        print("signed v1 + v2 (needs a host that supports signature-v2.bin)")
     # Re-verify the exact bytes being written.
     validate_entries(entries, require_signed=True)
 
@@ -661,7 +750,7 @@ def cmd_sign(args):
                                      manifest["version"])
     order = ["manifest.json", "classes.dex", "icon.png", "banner.png"]
     order += sorted(k for k in entries if k.startswith("assets/"))
-    order += ["publickey.der", "signature.bin"]
+    order += ["publickey.der", "signature.bin", "signature-v2.bin"]
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for name in order:
             if name in entries:
@@ -695,6 +784,8 @@ def main(argv=None):
                    help="generate PREFIX-private.pem/-public.der first")
     p.add_argument("--bits", type=int, default=3072)
     p.add_argument("--out", help="output .nx path")
+    p.add_argument("--v2", action="store_true",
+                   help="also add signature-v2.bin (names and lengths signed)")
     p.set_defaults(fn=cmd_sign)
     args = ap.parse_args(argv)
     try:
